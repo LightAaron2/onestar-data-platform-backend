@@ -18,4 +18,4 @@ uvicorn app.main:app --reload --host 0.0.0.0 --port 8888
 
 ## 已有API
 
-- **GET** `/api/v1/status` – Health check
+- **GET** `/api/v1/status` – 服务器运行 check
