@@ -16,10 +16,17 @@ pip install -r requirements.txt
 uvicorn app.main:app --reload --host 0.0.0.0 --port 8888
 ```
 
-## 已有API
+## 停止服务
+```bash
+Ctrl + C
+```
+
+## 开发进度
+
+### 已有API
 
 - **GET** `/api/v1/status` – 服务器运行 check
 
-## 未做API
+### 未做API
 
 - **GET** `/api/v0/data` - 取数据
