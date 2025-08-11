@@ -9,7 +9,7 @@ async def get_data():
                 'name': '坐标X',
                 'value': '-1.20',
                 'time': '2017-10-01 14:10',
-            },ß
+            },
             {
                 'id': '2',
                 'name': '坐标Y',
