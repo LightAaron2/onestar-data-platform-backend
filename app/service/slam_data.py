@@ -1,3 +1,27 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+本地数据采集后端（FastUMI 简化版）
+* 通过 WebSocket 控制开始 / 停止采集
+* 采集视频帧 + SLAM 位姿到 HDF5
+"""
+# import asyncio,
+# from aiohttp import web, WSMsgType
+import cv2, uuid, json, time, logging, threading, signal, os, sys
+import h5py, numpy as np, rospy
+from sensor_msgs.msg import Image
+from geometry_msgs.msg import PoseStamped
+from collections import deque
+
+import matplotlib.pyplot as plt
+
+plt.rcParams['font.family'] = 'Noto Sans CJK JP'   # 名称以 fc-list 输出为准
+plt.rcParams['axes.unicode_minus'] = False         # 避免负号显示为方框
+
+logging.basicConfig(level=logging.INFO,
+    format='%(asctime)s - %(levelname)s - %(message)s')
+logger = logging.getLogger(__name__)
+
 # ---------- 采集相关全局状态 ----------
 recording_enabled = False          # 是否正在采集
 record_lock       = threading.Lock()
@@ -45,12 +69,43 @@ class CameraStream:
         with self._lock:
             return None if self._frm is None else self._frm.copy()
 
+# ---------- 摄像头订阅 ----------
+def create_camera(idx, topic):
+    cam = {"idx": idx, "topic": topic, "_frm": None, "_lock": threading.Lock()}
+
+    def on_img(msg):
+        try:
+            data = np.frombuffer(msg.data, np.uint8)
+            if msg.encoding in ('bgr8', 'rgb8'):
+                img = data.reshape(msg.height, msg.width, 3)
+                if msg.encoding == 'rgb8':
+                    img = cv2.cvtColor(img, cv2.COLOR_RGB2BGR)
+            else:  # mono8 等
+                gray = data.reshape(msg.height, msg.width)
+                img = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+            with cam["_lock"]:
+                cam["_frm"] = img
+        except Exception as e:
+            logger.error("Camera%d 解码失败: %s", cam["idx"], e)
+
+    def frame():
+        with cam["_lock"]:
+            return None if cam["_frm"] is None else cam["_frm"].copy()
+
+    # 绑定回调
+    cam["sub"] = rospy.Subscriber(topic, Image, on_img, queue_size=1)
+    cam["frame"] = frame
+    return cam
+
+
 # ---------- ROS SLAM 回调 ----------
 def slam_cb(msg: PoseStamped):
     p, o = msg.pose.position, msg.pose.orientation
-    rec  = [p.x, p.y, p.z, o.x, o.y, o.z, o.w]
+    rec  = [p.x, p.y, p.z, o.x, o.y, o.z, o.w]        
+    # print("slam_cb() received:", rec)
     with slam_lock:
         slam_buf.append((time.time(), rec))
+    # return rec
 
 # ---------- HDF5 工具 ----------
 def _open_h5():
@@ -82,14 +137,30 @@ def _close_h5():
     # 重置所有句柄
     h5f = img_ds = img_ts_ds = pose_ds = pose_ts_ds = None
 
+def get_slam():
+        """
+        获取最新的 SLAM 数据 (7 参数)，如果没有则返回 None
+        """
+        data = []
+        with slam_lock:
+            pkt = slam_buf[-1] if slam_buf else None
+        if not pkt:
+            return None
+        ts, data = pkt
+        return {"timestamp": ts, "data": data}
 
-######
-#
-# 要改 - 
-#
-######
+def wait_for_first_slam(timeout=2.0, poll=0.05):
+    """等待首帧，超时返回 None"""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        v = get_slam()
+        if v is not None:
+            return v
+        time.sleep(poll)
+    return None
 
-# ---------- 后端主体 ---------- 
+
+# ---------- 后端主体 ----------
 class Backend:
     def __init__(self):
         self.app   = web.Application()
@@ -168,6 +239,7 @@ class Backend:
                         self.ws_set.discard(w)
             await asyncio.sleep(0.1)
 
+    
     # ---- 线程：写 HDF5 ----
     def _writer(self):
         """
@@ -210,14 +282,9 @@ class Backend:
         with record_lock:
             if h5f:
                 _close_h5()
-                
 
-######
-#
-# 要改 - 包裹成一个可以在api.py里引用的函数，对外暴露
-#
-######
-async def run(self, host="0.0.0.0", port=8080):
+    async def run(self, host="0.0.0.0", port=8080):
+        print("程序已启动")
         # ROS 初始化
         try:
             rospy.init_node('local_backend', anonymous=True)
@@ -235,6 +302,9 @@ async def run(self, host="0.0.0.0", port=8080):
         runner = web.AppRunner(self.app); await runner.setup()
         site   = web.TCPSite(runner, host, port); await site.start()
         logger.info("Backend 运行在 http://%s:%d", host, port)
+        print("Backend 运行在 http://localhost:" + str(port))
+
+
         # 启动后台协程 / 线程
         asyncio.create_task(self._broadcast_slam())
         threading.Thread(target=self._writer, daemon=True).start()
@@ -242,3 +312,38 @@ async def run(self, host="0.0.0.0", port=8080):
         while not exit_flag:
             await asyncio.sleep(1)
         await runner.cleanup()
+
+# ---------- 入口 ----------
+# if __name__ == "__main__":
+#     asyncio.run(Backend().run())
+class SlamDataService():
+    @staticmethod
+    def run():
+        print("程序已启动")
+        # ROS 初始化
+        try:
+            rospy.init_node('local_backend', anonymous=True)
+        except rospy.ROSException:
+            logger.warning("ROS 初始化失败，继续运行")
+
+        # 摄像头发现
+        topics = rospy.get_published_topics()
+        cams   = [t for t,m in topics if m=="sensor_msgs/Image"]
+        for idx, topic in enumerate(cams):
+            cams[idx] = create_camera(idx, topic)
+            # CameraStream从class改成方法。或其他存储方式
+            logger.info("检测到摄像头: %s", topic)
+        sub = rospy.Subscriber("/xv_sdk/xv_dev/slam/visual_pose",
+                        PoseStamped, slam_cb, queue_size=10)
+
+        # 启动后台协程 / 线程
+        #先得到slam_buff
+        
+        slam_data= wait_for_first_slam(timeout=2.0)
+        print(slam_data)
+        return slam_data
+""" 
+    conda activate Aug
+    cd data-open-platform-backend/
+    uvicorn app.main:app --reload --host 0.0.0.0 --port 8888
+"""

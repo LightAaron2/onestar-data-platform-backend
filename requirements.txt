@@ -3,3 +3,9 @@ uvicorn[standard]
 pydantic
 python-dotenv
 pydantic-settings
+rospy
+sensor_msgs
+geometry_msgs
+numpy==1.24.3
+opencv-python==4.8.1.78
+h5py==3.14.0
