@@ -1,36 +1,49 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
+此版本slam和视频流可动态传输至前端
 本地数据采集后端（FastUMI 简化版）
 * 通过 WebSocket 控制开始 / 停止采集
 * 采集视频帧 + SLAM 位姿到 HDF5
 """
-# import asyncio,
-# from aiohttp import web, WSMsgType
 import cv2, uuid, json, time, logging, threading, signal, os, sys
-import h5py, numpy as np, rospy
-from sensor_msgs.msg import Image
-from geometry_msgs.msg import PoseStamped
+import h5py, numpy as np
 from collections import deque
 
 import matplotlib.pyplot as plt
 
-plt.rcParams['font.family'] = 'Noto Sans CJK JP'   # 名称以 fc-list 输出为准
-plt.rcParams['axes.unicode_minus'] = False         # 避免负号显示为方框
+# 检查环境变量，判断是否是本地测试模式
+is_local_test = os.environ.get('IS_LOCAL_TEST') == 'true'
+
+if is_local_test:
+    print("Running in local test mode, using rospy_local.")
+    # 动态导入模拟模块
+    from . import rospy_local as rospy
+else:
+    print("Running in company, using real rospy.")
+    # 导入真正的 rospy
+    import rospy
+
+from sensor_msgs.msg import Image
+from geometry_msgs.msg import PoseStamped
+
+plt.rcParams['font.family'] = 'Noto Sans CJK JP'
+plt.rcParams['axes.unicode_minus'] = False
 
 logging.basicConfig(level=logging.INFO,
     format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
 
-# ---------- 采集相关全局状态 ----------
-recording_enabled = False          # 是否正在采集
-record_lock       = threading.Lock()
-h5f               = None           # 当前 HDF5 句柄
-img_ds = img_ts_ds = pose_ds = pose_ts_ds = None
+# ---------- 采集相关全局状态 ----------  # ADD
+recording_enabled = False  # ADD
+record_lock       = threading.Lock()  # ADD
+h5f = None  # ADD
+img_ds = img_ts_ds = pose_ds = pose_ts_ds = None  # ADD
+_last_record_path = None  # ADD
 
 # ---------- 退出标志 ----------
 exit_flag = False
-def signal_handler(sig, _):                          # Ctrl-C 优雅退出
+def signal_handler(sig, _):
     global exit_flag
     logger.warning("收到信号 %s, 即将退出…", sig)
     exit_flag = True
@@ -41,38 +54,13 @@ signal.signal(signal.SIGTERM, signal_handler)
 slam_buf  = deque(maxlen=50)
 slam_lock = threading.Lock()
 
-# ---------- 摄像头订阅 ----------
-class CameraStream:
-    def __init__(self, idx, topic):
-        self.idx  = idx
-        self.topic= topic
-        self._frm = None
-        self._lock= threading.Lock()
-        self.sub  = rospy.Subscriber(topic, Image, self.on_img, queue_size=1)
+# “最新一帧”与条件变量（长轮询、SSE）
+_latest_slam = None
+_cond        = threading.Condition()
 
-    def on_img(self, msg):
-        try:
-            data = np.frombuffer(msg.data, np.uint8)
-            if msg.encoding in ('bgr8', 'rgb8'):
-                img = data.reshape(msg.height, msg.width, 3)
-                if msg.encoding == 'rgb8':
-                    img = cv2.cvtColor(img, cv2.COLOR_RGB2BGR)
-            else:  # mono8 等
-                gray= data.reshape(msg.height, msg.width)
-                img = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
-            with self._lock:
-                self._frm = img
-        except Exception as e:
-            logger.error("Camera%d 解码失败: %s", self.idx, e)
-
-    def frame(self):
-        with self._lock:
-            return None if self._frm is None else self._frm.copy()
-
-# ---------- 摄像头订阅 ----------
+# ---------- 摄像头订阅与帧抓取 ----------
 def create_camera(idx, topic):
     cam = {"idx": idx, "topic": topic, "_frm": None, "_lock": threading.Lock()}
-
     def on_img(msg):
         try:
             data = np.frombuffer(msg.data, np.uint8)
@@ -80,270 +68,219 @@ def create_camera(idx, topic):
                 img = data.reshape(msg.height, msg.width, 3)
                 if msg.encoding == 'rgb8':
                     img = cv2.cvtColor(img, cv2.COLOR_RGB2BGR)
-            else:  # mono8 等
+            else:
                 gray = data.reshape(msg.height, msg.width)
                 img = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
             with cam["_lock"]:
                 cam["_frm"] = img
         except Exception as e:
             logger.error("Camera%d 解码失败: %s", cam["idx"], e)
-
     def frame():
         with cam["_lock"]:
             return None if cam["_frm"] is None else cam["_frm"].copy()
-
-    # 绑定回调
     cam["sub"] = rospy.Subscriber(topic, Image, on_img, queue_size=1)
     cam["frame"] = frame
     return cam
 
-
 # ---------- ROS SLAM 回调 ----------
 def slam_cb(msg: PoseStamped):
     p, o = msg.pose.position, msg.pose.orientation
-    rec  = [p.x, p.y, p.z, o.x, o.y, o.z, o.w]        
-    # print("slam_cb() received:", rec)
+    rec  = [p.x, p.y, p.z, o.x, o.y, o.z, o.w]
+    ts   = time.time()
+
     with slam_lock:
-        slam_buf.append((time.time(), rec))
-    # return rec
+        slam_buf.append((ts, rec))
+    # 更新“最新一帧”并唤醒等待者
+    with _cond:                              
+        global _latest_slam                  
+        _latest_slam = {"timestamp": ts, "data": rec}  
+        _cond.notify_all()                  
 
-# ---------- HDF5 工具 ----------
-def _open_h5():
-    global h5f, img_ds, img_ts_ds, pose_ds, pose_ts_ds
-    ts   = time.strftime("%Y%m%d_%H%M%S")
-    outd = "./recorded_data"
-    os.makedirs(outd, exist_ok=True)
-    h5f  = h5py.File(os.path.join(outd, f"record_{ts}.hdf5"), "w")
-    H, W = 1080, 1920            # 可按实际分辨率调整
-    img_ds     = h5f.create_dataset("images", (0, H, W, 3),
-                 maxshape=(None, H, W, 3), chunks=(1, H, W, 3),
-                 dtype="uint8", compression="gzip")
-    img_ts_ds  = h5f.create_dataset("img_ts", (0,), maxshape=(None,),
-                 dtype="float64")
-    pose_ds    = h5f.create_dataset("poses", (0, 7), maxshape=(None, 7),
-                 dtype="float32")
-    pose_ts_ds = h5f.create_dataset("pose_ts", (0,), maxshape=(None,),
-                 dtype="float64")
-    logger.info("HDF5 文件已创建: %s", h5f.filename)
+    # 录制：若开启则落盘  # ADD
+    _maybe_write(ts, rec)  # ADD
 
-def _close_h5():
-    """
-    关闭当前 HDF5，并将所有句柄重置为 None，防止后续误用
-    """
-    global h5f, img_ds, img_ts_ds, pose_ds, pose_ts_ds
-    if h5f:                      # 先确保真的打开过
-        h5f.close()
-        logger.info("HDF5 已关闭: %s", h5f.filename)
-    # 重置所有句柄
-    h5f = img_ds = img_ts_ds = pose_ds = pose_ts_ds = None
+# 对外 API —— 立即取最新一帧
+def latest():                                 
+    with _cond:                               
+        return None if _latest_slam is None else dict(_latest_slam)  
 
-def get_slam():
-        """
-        获取最新的 SLAM 数据 (7 参数)，如果没有则返回 None
-        """
-        data = []
-        with slam_lock:
-            pkt = slam_buf[-1] if slam_buf else None
-        if not pkt:
-            return None
-        ts, data = pkt
-        return {"timestamp": ts, "data": data}
+#对外 API —— 等待一帧“比 last_ts 更新”的数据（长轮询/SSE）
+def wait_next(last_ts=None, timeout=2.0):
+    deadline = time.time() + (timeout if timeout else 1e9)
+    with _cond:
+        while True:
+            if _latest_slam and (last_ts is None or _latest_slam["timestamp"] > last_ts):
+                return dict(_latest_slam)
+            remain = deadline - time.time()
+            if remain <= 0:
+                return None
+            _cond.wait(remain)
 
-def wait_for_first_slam(timeout=2.0, poll=0.05):
-    """等待首帧，超时返回 None"""
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        v = get_slam()
-        if v is not None:
-            return v
-        time.sleep(poll)
-    return None
+# ---------- ROS 初始化与视频功能 ----------
+def ros_init_once():
+    try:
+        rospy.init_node('local_backend', anonymous=True, disable_signals=True)
+    except rospy.ROSException:
+        logger.warning("ROS 可能已初始化，继续")
 
+class SlamDataService():
+    _inited = False
+    _cam = None
+    _last_jpg = None
+    _last_jpg_lock = threading.Lock()
 
-# ---------- 后端主体 ----------
-class Backend:
-    def __init__(self):
-        self.app   = web.Application()
-        self.ws_set= set()
-        self.cams  = {}
-        self._setup_routes()
-
-    # ---- 路由 ----
-    def _setup_routes(self):
-        self.app.router.add_static('/static', './static')
-        self.app.router.add_get('/', self.page)
-        self.app.router.add_get('/ws', self.ws_handler)
-        self.app.router.add_get('/camera/{cid}/stream', self.mjpg)
-
-    async def page(self, _):          # 首页
-        return web.FileResponse('./static/index.html')
-
-    async def ws_handler(self, req):
-        ws = web.WebSocketResponse()
-        await ws.prepare(req)
-        self.ws_set.add(ws)
-        try:
-            async for m in ws:
-                if m.type is WSMsgType.TEXT:
-                    await self._handle_ws(ws, json.loads(m.data))
-        finally:
-            self.ws_set.discard(ws)
-        return ws
-
-    async def _handle_ws(self, ws, data):
-        global recording_enabled
-        if data.get("type")=="command":
-            action = data.get("action")
-            if action=="start_record" and not recording_enabled:
-                with record_lock:
-                    recording_enabled = True
-                    _open_h5()
-                await ws.send_json({"type":"record_status","state":"started"})
-                logger.info("开始采集")
-            elif action=="stop_record" and recording_enabled:
-                with record_lock:
-                    recording_enabled = False
-                    _close_h5()
-                await ws.send_json({"type":"record_status","state":"stopped"})
-                logger.info("停止采集")
-        # 其余指令可在此扩展
-
-    async def mjpg(self, req):
-        cid = int(req.match_info['cid'])
-        if cid not in self.cams:
-            return web.Response(text="Camera not found", status=404)
-        resp = web.StreamResponse(status=200,
-             headers={'Content-Type':
-                      'multipart/x-mixed-replace; boundary=frame'})
-        await resp.prepare(req)
-        while not exit_flag:
-            frm = self.cams[cid].frame()
-            if frm is not None:
-                _, buf = cv2.imencode('.jpg', frm,[cv2.IMWRITE_JPEG_QUALITY,80])
-                await resp.write(b"--frame\r\nContent-Type: image/jpeg\r\n\r\n")
-                await resp.write(buf.tobytes()+b"\r\n")
-            await asyncio.sleep(0.033)
-        return resp
-
-    # ---- 线程：广播 SLAM ----
-    async def _broadcast_slam(self):
-        while not exit_flag:
-            with slam_lock:
-                pkt = slam_buf[-1] if slam_buf else None
-            if pkt and self.ws_set:
-                _, data = pkt
-                for w in list(self.ws_set):
-                    try:
-                        await w.send_json({"type":"slam","data":data})
-                    except:
-                        self.ws_set.discard(w)
-            await asyncio.sleep(0.1)
-
-    
-    # ---- 线程：写 HDF5 ----
-    def _writer(self):
-        """
-        独立线程：把缓存中的视频帧 & SLAM 位姿写入 HDF5
-        采集中才写；没在采集直接 sleep。
-        """
-        global img_ds, img_ts_ds, pose_ds, pose_ts_ds
-        while not exit_flag:
-            # ---------- 只在采集状态下工作 ----------
-            if recording_enabled and h5f:
-                with record_lock:          # 保护共享资源
-                    # 由于锁住，所以 stop_record 不会在此期间关闭文件
-                    if not (recording_enabled and h5f):
-                        # 状态已变，立刻跳过
-                        time.sleep(0.01)
-                        continue
-
-                    # ---- 写视频帧 ----
-                    for cam in self.cams.values():
-                        frm = cam.frame()
-                        if frm is not None:
-                            n = img_ds.shape[0]
-                            img_ds.resize(n + 1, 0)
-                            img_ds[n] = frm
-                            img_ts_ds.resize(n + 1, 0)
-                            img_ts_ds[n] = time.time()
-
-                    # ---- 写 SLAM ----
-                    with slam_lock:
-                        while slam_buf:
-                            t, slam = slam_buf.popleft()
-                            m = pose_ds.shape[0]
-                            pose_ds.resize(m + 1, 0)
-                            pose_ds[m] = slam
-                            pose_ts_ds.resize(m + 1, 0)
-                            pose_ts_ds[m] = t
-            else:
-                # 未采集，轻量 sleep，避免空转
-                time.sleep(0.05)
-        with record_lock:
-            if h5f:
-                _close_h5()
-
-    async def run(self, host="0.0.0.0", port=8080):
-        print("程序已启动")
-        # ROS 初始化
-        try:
-            rospy.init_node('local_backend', anonymous=True)
-        except rospy.ROSException:
-            logger.warning("ROS 初始化失败，继续运行")
-        # 摄像头发现
-        topics = rospy.get_published_topics()
-        cams   = [t for t,m in topics if m=="sensor_msgs/Image"]
-        for idx, topic in enumerate(cams):
-            self.cams[idx] = CameraStream(idx, topic)
-            logger.info("检测到摄像头: %s", topic)
+    @staticmethod
+    def _ensure_init():
+        if SlamDataService._inited:
+            return
+        ros_init_once()
         rospy.Subscriber("/xv_sdk/xv_dev/slam/visual_pose",
                          PoseStamped, slam_cb, queue_size=10)
-        # aiohttp
-        runner = web.AppRunner(self.app); await runner.setup()
-        site   = web.TCPSite(runner, host, port); await site.start()
-        logger.info("Backend 运行在 http://%s:%d", host, port)
-        print("Backend 运行在 http://localhost:" + str(port))
 
-
-        # 启动后台协程 / 线程
-        asyncio.create_task(self._broadcast_slam())
-        threading.Thread(target=self._writer, daemon=True).start()
-        # 主循环
-        while not exit_flag:
-            await asyncio.sleep(1)
-        await runner.cleanup()
-
-# ---------- 入口 ----------
-# if __name__ == "__main__":
-#     asyncio.run(Backend().run())
-class SlamDataService():
-    @staticmethod
-    def run():
-        print("程序已启动")
-        # ROS 初始化
+        # 你已有的视频话题（彩色图）
         try:
-            rospy.init_node('local_backend', anonymous=True)
-        except rospy.ROSException:
-            logger.warning("ROS 初始化失败，继续运行")
+            SlamDataService._cam = create_camera(0, "/xv_sdk/xv_dev/color_camera/image_color")
+            logger.info("已订阅视频话题: /xv_sdk/xv_dev/color_camera/image_color")
+        except Exception as e:
+            logger.error("订阅视频失败: %s", e)
+            SlamDataService._cam = None
 
-        # 摄像头发现
-        topics = rospy.get_published_topics()
-        cams   = [t for t,m in topics if m=="sensor_msgs/Image"]
-        for idx, topic in enumerate(cams):
-            cams[idx] = create_camera(idx, topic)
-            # CameraStream从class改成方法。或其他存储方式
-            logger.info("检测到摄像头: %s", topic)
-        sub = rospy.Subscriber("/xv_sdk/xv_dev/slam/visual_pose",
-                        PoseStamped, slam_cb, queue_size=10)
+        SlamDataService._inited = True
+        logger.info("SlamDataService 初始化完成（已订阅 SLAM/Video）")  
 
-        # 启动后台协程 / 线程
-        #先得到slam_buff
-        
-        slam_data= wait_for_first_slam(timeout=2.0)
-        print(slam_data)
-        return slam_data
-""" 
-    conda activate Aug
-    cd data-open-platform-backend/
-    uvicorn app.main:app --reload --host 0.0.0.0 --port 8888
-"""
+    @staticmethod
+    def _get_frame_bgr():  
+        SlamDataService._ensure_init()
+        cam = SlamDataService._cam
+        if not cam:
+            return None
+        try:
+            return cam["frame"]()
+        except Exception:
+            return None
+
+    @staticmethod
+    def video_latest_jpeg(quality: int = 80):
+        frm = SlamDataService._get_frame_bgr()
+        if frm is None:
+            with SlamDataService._last_jpg_lock:
+                return SlamDataService._last_jpg
+        ok, buf = cv2.imencode(".jpg", frm, [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)])
+        if not ok:
+            return None
+        jpg = bytes(buf)
+        with SlamDataService._last_jpg_lock:
+            SlamDataService._last_jpg = jpg
+        return jpg
+
+    @staticmethod
+    def video_mjpeg_generator(fps: float = 15.0, quality: int = 80):
+        boundary = b"--frame\r\n"
+        interval = 1.0 / max(1.0, fps)
+        while True:
+            jpg = SlamDataService.video_latest_jpeg(quality=quality)
+            if jpg is None:
+                time.sleep(0.05)
+                continue
+            yield boundary
+            yield b"Content-Type: image/jpeg\r\n"
+            yield f"Content-Length: {len(jpg)}\r\n\r\n".encode("ascii")
+            yield jpg
+            yield b"\r\n"
+            time.sleep(interval)
+
+    @staticmethod
+    def latest():  
+        SlamDataService._ensure_init()  
+        return latest()  
+
+    @staticmethod
+    def wait_next(last_ts=None, timeout=2.0):  
+        SlamDataService._ensure_init()  
+        return wait_next(last_ts, timeout) 
+
+    @staticmethod
+    def start_recording():  # ADD
+        SlamDataService._ensure_init()  # ADD
+        return start_recording_internal()  # ADD
+
+    @staticmethod
+    def stop_recording():  # ADD
+        return stop_recording_internal()  # ADD
+
+
+# ===== HDF5 工具与录制控制（最小入侵） =====  # ADD
+def _append_row(ds, value):  # ADD
+    n = ds.shape[0]          # ADD
+    ds.resize((n+1,) + ds.shape[1:])  # ADD
+    ds[n] = value            # ADD
+
+def _open_h5(H=1080, W=1920):  # ADD
+    global h5f, img_ds, img_ts_ds, pose_ds, pose_ts_ds, _last_record_path  # ADD
+    ts = time.strftime("%Y%m%d_%H%M%S")  # ADD
+    outd = "./recorded"  # ADD
+    os.makedirs(outd, exist_ok=True)  # ADD
+    path = os.path.join(outd, f"record_{ts}.hdf5")  # ADD
+    h5f = h5py.File(path, "w")  # ADD
+    img_ds     = h5f.create_dataset("images", (0, H, W, 3), maxshape=(None, H, W, 3), chunks=(1, H, W, 3), dtype="uint8", compression="gzip")  # ADD
+    img_ts_ds  = h5f.create_dataset("img_ts", (0,), maxshape=(None,), dtype="float64")  # ADD
+    pose_ds    = h5f.create_dataset("poses", (0, 7), maxshape=(None, 7), dtype="float32")  # ADD
+    pose_ts_ds = h5f.create_dataset("pose_ts", (0,), maxshape=(None,), dtype="float64")  # ADD
+    _last_record_path = path  # ADD
+    logger.info("HDF5 文件已创建: %s", h5f.filename)  # ADD
+    return path  # ADD
+
+def _close_h5():  # ADD
+    global h5f, img_ds, img_ts_ds, pose_ds, pose_ts_ds  # ADD
+    if h5f:  # ADD
+        h5f.close()  # ADD
+        logger.info("HDF5 已关闭")  # ADD
+    h5f = img_ds = img_ts_ds = pose_ds = pose_ts_ds = None  # ADD
+
+class _RecHelpers:  # ADD
+    @staticmethod
+    def write(ts, rec, frame):  # ADD
+        if h5f is None:  # ADD
+            return  # ADD
+        with record_lock:  # ADD
+            _append_row(pose_ds, np.asarray(rec, dtype=np.float32))  # ADD
+            _append_row(pose_ts_ds, np.array(ts, dtype=np.float64))  # ADD
+            if frame is not None and img_ds is not None:  # ADD
+                H, W = img_ds.shape[1], img_ds.shape[2]  # ADD
+                if frame.shape[0] != H or frame.shape[1] != W:  # ADD
+                    frame = cv2.resize(frame, (W, H))  # ADD
+                _append_row(img_ds, frame.astype(np.uint8))  # ADD
+                _append_row(img_ts_ds, np.array(ts, dtype=np.float64))  # ADD
+
+def _maybe_write(ts, rec):  # ADD
+    if not recording_enabled or h5f is None:  # ADD
+        return  # ADD
+    try:  # ADD
+        frame = SlamDataService._get_frame_bgr() if hasattr(SlamDataService, '_get_frame_bgr') else None  # ADD
+        _RecHelpers.write(ts, rec, frame)  # ADD
+    except Exception as e:  # ADD
+        logger.warning("录制写入失败: %s", e)  # ADD
+
+def _get_frame_dims():  # ADD
+    frm = SlamDataService._get_frame_bgr() if hasattr(SlamDataService, '_get_frame_bgr') else None  # ADD
+    if frm is not None:  # ADD
+        return frm.shape[0], frm.shape[1]  # ADD
+    return 1080, 1920  # ADD
+
+def start_recording_internal():  # ADD
+    global recording_enabled  # ADD
+    if recording_enabled:  # ADD
+        return _last_record_path  # ADD
+    H, W = _get_frame_dims()  # ADD
+    path = _open_h5(H, W)  # ADD
+    recording_enabled = True  # ADD
+    return path  # ADD
+
+def stop_recording_internal():  # ADD
+    global recording_enabled  # ADD
+    if not recording_enabled:  # ADD
+        return _last_record_path  # ADD
+    recording_enabled = False  # ADD
+    path = _last_record_path  # ADD
+    _close_h5()  # ADD
+    return path  # ADD

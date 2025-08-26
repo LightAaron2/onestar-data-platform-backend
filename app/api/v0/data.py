@@ -1,227 +1,135 @@
 from fastapi import APIRouter
-'''
-公司本地Ubuntu运行得把下方代码 -- 去掉注释 -- 
-'''
-# from ...service.slam_data import SlamDataService
+from fastapi.responses import StreamingResponse, Response, JSONResponse 
+from typing import Optional  
+from ...service.slam_data import SlamDataService
+import time, json  
+# ====== 新增导入用于下载文件 ======
+from fastapi.responses import FileResponse  # ADD
+import os         
 
-import asyncio,time
+# 参数
+#去掉统一前缀，改为在每个路由上写“绝对路径”，这样可同时兼容 /api/v0 和 /test/api/v0
+router = APIRouter()  # CHG
 
-router = APIRouter(prefix="/api/v0")
+#记录上次下发帧时间，实现“有新帧才返回”的长轮询
+_last_sent_ts = 0.0  # ADD
 
-"""
-FastAPI 版：实时视频(MJPEG) + SLAM(WebSocket)
-- 发现 ROS 摄像头话题，并以 /api/stream/{cid} 推流（multipart/x-mixed-replace）
-- 通过 /ws/slam 推送最新 SLAM 位姿（~10Hz）
-- 提供 /api/cameras 列出已发现的话题，方便前端选择
-- 允许跨域，便于本地 Umi/React 开发
-"""
+# ======= 录制控制（开始/停止） =======  # ADD
+@router.post("/api/v0/record/start")          # ADD
+@router.post("/test/api/v0/record/start")     # ADD
+async def record_start():                      # ADD
+    path = SlamDataService.start_recording()   # ADD
+    return {"ok": bool(path), "file": path}    # ADD
 
-# --- WebSocket: SLAM 实时推送（~10Hz） ---
-@app.websocket("/ws/slamdata")
-async def ws_slam(ws: WebSocket):
-    await ws.accept()
-    try:
-        while True:
-            # 这里不需等客户端消息，服务端主动推
-            with slam_lock:
-                pkt = slam_buf[-1] if slam_buf else None
-            if pkt:
-                ts, data = pkt
-                await ws.send_json({"type": "slam", "ts": ts, "data": data})
-            await asyncio.sleep(0.1)  # ~10Hz
-    except WebSocketDisconnect:
-        pass
+@router.post("/api/v0/record/stop")           # ADD
+@router.post("/test/api/v0/record/stop")      # ADD
+async def record_stop():                       # ADD
+    path = SlamDataService.stop_recording()    # ADD
+    return {"ok": bool(path), "file": path}    # ADD
 
-# 检查摄像头数目
-cams: Dict[int, CameraStream] = {}
-
-@app.get("/api/cameras")
-def list_cameras():
-    """列出已发现的摄像头话题"""
-    return JSONResponse([
-        {"cid": cid, "topic": cs.topic} for cid, cs in cams.items()
-    ])
+# ======= 下载最近保存的 HDF5 文件（通过 file 路径） =======  # ADD
+@router.get("/api/v0/record/download")        # ADD
+@router.get("/test/api/v0/record/download")   # ADD
+async def record_download(file: str):          # ADD
+    if not file or not os.path.exists(file):   # ADD
+        return Response(status_code=404)       # ADD
+    filename = os.path.basename(file)          # ADD
+    return FileResponse(path=file, filename=filename, media_type="application/octet-stream")  # ADD
 
 
-
-# 视频推流
-def _mjpg_generator(cid: int, fps: float = 30.0):
-    """在子线程里取帧并编码为 MJPEG 分片"""
-    boundary = b"--frame\r\n"
-    content  = b"Content-Type: image/jpeg\r\n\r\n"
-    interval = 1.0 / max(1.0, fps)
-    if cid not in cams:
-        yield b""
-        return
-    while not exit_flag:
-        frm = cams[cid].frame()
-        if frm is not None:
-            ok, buf = cv2.imencode(".jpg", frm, [cv2.IMWRITE_JPEG_QUALITY, 80])
-            if ok:
-                yield boundary + content + buf.tobytes() + b"\r\n"
-        time.sleep(interval)
-        
-@app.get("/api/stream/{cid}")
-def stream_mjpeg(cid: int):
-    """MJPEG 推流。前端用 <img src=...> 即可显示实时视频"""
-    if cid not in cams:
-        return JSONResponse({"error": "Camera not found"}, status_code=404)
-    return StreamingResponse(
-        _mjpg_generator(cid),
-        media_type="multipart/x-mixed-replace; boundary=frame")
-
-
-
-@router.get("/data", tags=["Data"])
-async def get_data(mode: str = None):
-    if mode == 'test':
-        # data =  [{
-        #             'id': '1',
-        #             'name': '坐标X',
-        #             'value': '-1.20',
-        #             'time': '2017-10-01 14:10',
-        #         },
-        #         {
-        #             'id': '2',
-        #             'name': '坐标Y',
-        #             'value': '-0.300',
-        #             'time': '2017-10-01 14:05',
-        #         },
-        #         {
-        #             'id': '3',
-        #             'name': '坐标Z',
-        #             'value': '-0.01',
-        #             'time': '2017-10-01 13:05',
-        #         }]
-        xyzdata = [{
-                    'id': '1',
-                    'name': '坐标X',
-                    'value': f"{0.01130703929811716:.4f}",
-                    'time': time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time()))
-                },
-                {
-                    'id': '2',
-                    'name': '坐标Y',
-                    'value': f"{-0.005105257034301758:.4f}",
-                    'time': time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time()))
-                },
-                {
-                    'id': '3',
-                    'name': '坐标Z',
-                    'value': f"{0.0746081992983818:.4f}",
-                    'time': time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time()))
-                }]
-        qdata = [{
-                    'id': '1',
-                    'name': 'QX',
-                    'value': f"{0.05501674834144487:.4f}",
-                    'time': time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time()))
-                },
-                {
-                    'id': '2',
-                    'name': 'QY',
-                    'value': f"{-0.37230435148686897:.4f}",
-                    'time': time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time()))
-                },
-                {
-                    'id': '3',
-                    'name': 'QZ',
-                    'value': f"{0.01900691652333873:.4f}",
-                    'time': time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time()))
-                },
-                {
-                    'id': '4',
-                    'name': 'QW',
-                    'value': f"{0.926283630639207:.4f}",
-                    'time': time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time()))
-                }]
-    else:
-        ###### ###### ###### ######
-        ###### ###### ###### ######
-        
-        #asyncio.run(Backend().run())
-        '''
-        公司本地Ubuntu运行得把下方代码 -- 去掉注释 -- 
-        '''
-        slamDataSource = SlamDataService.run()
-        '''
-        公司本地Ubuntu运行得把下方代码 -- 注释 ---
-        '''
-        # slamDataSource = {
-        #                     "timestamp":1755485115.450345,
-        #                     "data":[0.01130703929811716,
-        #                     -0.005105257034301758,
-        #                     0.0746081992983818,
-        #                     0.05501674834144487,
-        #                     -0.37230435148686897,
-        #                     0.01900691652333873,
-        #                     0.926283630639207]
-        #                 }
-        ###### ###### ###### ######
-        ###### ###### ###### ######
-        
-        
-        print("slamDataSourceis", slamDataSource)    
-        xyzdata = [{
-                    'id': '1',
-                    'name': '坐标X',
-                    'value': format(slamDataSource["data"][0], ".4f"),
-                    'time': time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(slamDataSource["timestamp"]))
-                },
-                {
-                    'id': '2',
-                    'name': '坐标Y',
-                    'value': format(slamDataSource["data"][1], ".4f"),
-                    'time': time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(slamDataSource["timestamp"]))
-                },
-                {
-                    'id': '3',
-                    'name': '坐标Z',
-                    'value': format(slamDataSource["data"][2], ".4f"),
-                    'time': time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(slamDataSource["timestamp"]))
-                }]
-        qdata = [{
-                    'id': '1',
-                    'name': 'QX',
-                    'value': format(slamDataSource["data"][3], ".4f"),
-                    'time': time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(slamDataSource["timestamp"]))
-                },
-                {
-                    'id': '2',
-                    'name': 'QY',
-                    'value': format(slamDataSource["data"][4], ".4f"),
-                    'time': time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(slamDataSource["timestamp"]))
-                },
-                {
-                    'id': '3',
-                    'name': 'QZ',
-                    'value': format(slamDataSource["data"][5], ".4f"),
-                    'time': time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(slamDataSource["timestamp"]))
-                },
-                {
-                    'id': '4',
-                    'name': 'QW',
-                    'value': format(slamDataSource["data"][6], ".4f"),
-                    'time': time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(slamDataSource["timestamp"]))
-                }]
-    #路径是localhost:8888/api/v0/data
-    #返回值是{"data": {'xyzData': data}}
-    #data是一个列表，包含多个字典，每个字典有id、name、value和time四个键
-    #例如：{"id": "1", "name: "坐标X", "value": "-1.20", "time": "2017-10-01 14:10"}
-    #返回值的格式是{"data": {'xyzData': data}}   
-    # return {"data": {'xyzData': data}}     
+def _pack_table_payload(slam):  #工具函数
+    ts = slam["timestamp"]
+    d  = slam["data"]
+    tstr = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
+    xyzdata = [
+        {'id':'1','name':'坐标X','value':format(d[0], ".4f"),'time':tstr},
+        {'id':'2','name':'坐标Y','value':format(d[1], ".4f"),'time':tstr},
+        {'id':'3','name':'坐标Z','value':format(d[2], ".4f"),'time':tstr},
+    ]
+    qdata = [
+        {'id':'1','name':'QX','value':format(d[3], ".4f"),'time':tstr},
+        {'id':'2','name':'QY','value':format(d[4], ".4f"),'time':tstr},
+        {'id':'3','name':'QZ','value':format(d[5], ".4f"),'time':tstr},
+        {'id':'4','name':'QW','value':format(d[6], ".4f"),'time':tstr},
+    ]
     return {"data": {'xyzData': xyzdata, 'qData': qdata}}
-    
 
+# ======= 数据：一次性获取（长轮询） =======
+@router.get("/api/v0/data")
+@router.get("/test/api/v0/data")
+async def get_data(mode: Optional[str] = None):
+    global _last_sent_ts
+    slam = SlamDataService.wait_next(_last_sent_ts, timeout=5.0)  
+    if slam is None:
+        slam = SlamDataService.latest() or {"timestamp": time.time(), "data":[0]*7}
+    _last_sent_ts = slam["timestamp"]
+    return _pack_table_payload(slam)
 
-@router.post("/login/account", tags=["Status"])
-async def get_data():
+# ======= 数据：SSE 推送 =======
+@router.get("/api/v0/data/sse")
+@router.get("/test/api/v0/data/sse")
+async def get_data_sse():
+    async def gen():
+        last = 0.0
+        while True:
+            pkt = SlamDataService.wait_next(last, timeout=10.0)
+            if pkt is None:
+                yield f"event: keepalive\ndata: {json.dumps({'ts': time.time()})}\n\n"
+                continue
+            last = pkt["timestamp"]
+            yield f"data: {json.dumps(pkt)}\n\n"
+    return StreamingResponse(gen(), media_type="text/event-stream")
+
+# ======= 视频：最新快照 =======
+@router.get("/api/v0/video/snapshot")
+@router.get("/test/api/v0/video/snapshot")
+async def get_video_snapshot():
+    jpg = SlamDataService.video_latest_jpeg()
+    if jpg is None:
+        return Response(status_code=204)
+    return Response(content=jpg, media_type="image/jpeg")
+
+# ======= 视频：MJPEG 流 =======
+@router.get("/api/v0/video/mjpeg")
+@router.get("/test/api/v0/video/mjpeg")
+async def get_video_mjpeg():
+    boundary = "frame"
+    headers = {"Content-Type": f"multipart/x-mixed-replace; boundary={boundary}"}
+    return StreamingResponse(SlamDataService.video_mjpeg_generator(),
+                             headers=headers)
+
+# 登录、ping
+@router.post("/api/v0/login/account")       
+@router.post("/test/api/v0/login/account")  
+async def login_account():
     return {
         "status": 'ok',
         "auto_login": 1,
         "currentAuthority": 'user'
       }
 
-@router.get("/ping", tags=["Ping"])
+@router.get("/api/v0/ping")                 
+@router.get("/test/api/v0/ping")            
 async def connect_check():
     return {"sucesss": "pong","ip:port": "127.0.0.1:8888"}
+
+@router.get("/ping")
+def ping():
+    # 简单健康检查
+    return JSONResponse({"ok": True, "ts": int(time.time())})
+
+def _sse_iter():
+    # 非严格 SSE：每秒发一条心跳，前端若没有消费也不报错
+    try:
+        while True:
+            data = f'event: heartbeat\ndata: {int(time.time())}\n\n'
+            yield data.encode("utf-8")
+            time.sleep(1)
+    except GeneratorExit:
+        # 客户端断开
+        return
+
+@router.get("/data/stream")
+def data_stream():
+    # 若你还没对接真实数据，这个占位能避免 404
+    return StreamingResponse(_sse_iter(), media_type="text/event-stream")
