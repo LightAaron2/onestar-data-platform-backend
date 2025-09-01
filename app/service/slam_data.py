@@ -12,17 +12,28 @@ from collections import deque
 
 import matplotlib.pyplot as plt
 
+import rclpy
+
 # 检查环境变量，判断是否是本地测试模式
 is_local_test = os.environ.get('IS_LOCAL_TEST') == 'true'
-
-if is_local_test:
-    print("Running in local test mode, using rospy_local.")
-    # 动态导入模拟模块
-    from . import rospy_local as rospy
-else:
-    print("Running in company, using real rospy.")
-    # 导入真正的 rospy
-    import rospy
+env = 2
+# true:本地测试  1:ros1 2:ros2 
+rclpy_node = None
+if env == '0':
+    # print("Running in local test mode, using rospy_local.")
+    # # 动态导入模拟模块
+    # from . import rospy_local as rospy
+    pass
+elif env == '1':
+    # print("Running in company, using ROS1 real rospy.")
+    # # 导入真正的 rospy
+    # import rospy
+    pass
+elif env == '2':
+    print("Running in company, using ROS2 rclpy.")  # ROS2 ADD
+    import rclpy  # ROS2 ADD
+    from rclpy.executors import MultiThreadedExecutor  # ROS2 ADD
+    from rclpy.qos import QoSProfile  # ROS2 ADD
 
 from sensor_msgs.msg import Image
 from geometry_msgs.msg import PoseStamped
@@ -58,6 +69,15 @@ slam_lock = threading.Lock()
 _latest_slam = None
 _cond        = threading.Condition()
 
+
+# ========== ROS2 全局上下文（非本地测试时启用） ==========  # ROS2 ADD
+if env == '2':
+    rclpy_node = None            # ROS2 ADD
+    rclpy_executor = None        # ROS2 ADD
+    rclpy_spin_thread = None     # ROS2 ADD
+    qos_sensor = QoSProfile(depth=10) if env == '2' else None  # ROS2 ADD
+
+
 # ---------- 摄像头订阅与帧抓取 ----------
 def create_camera(idx, topic):
     cam = {"idx": idx, "topic": topic, "_frm": None, "_lock": threading.Lock()}
@@ -78,7 +98,13 @@ def create_camera(idx, topic):
     def frame():
         with cam["_lock"]:
             return None if cam["_frm"] is None else cam["_frm"].copy()
-    cam["sub"] = rospy.Subscriber(topic, Image, on_img, queue_size=1)
+    if env =='1':
+        # cam["sub"] = rospy.Subscriber(topic, Image, on_img, queue_size=1)
+        pass
+    elif env == '2':
+        global rclpy_node  # ROS2 ADD
+        cam["sub"] = rclpy_node.create_subscription(Image, topic, on_img, qos_sensor)  # ROS2 ADD
+    
     cam["frame"] = frame
     return cam
 
@@ -116,12 +142,18 @@ def wait_next(last_ts=None, timeout=2.0):
                 return None
             _cond.wait(remain)
 
-# ---------- ROS 初始化与视频功能 ----------
+# ---------- ROS2 初始化与视频功能 ----------
 def ros_init_once():
+    global rclpy_node
     try:
-        rospy.init_node('local_backend', anonymous=True, disable_signals=True)
-    except rospy.ROSException:
-        logger.warning("ROS 可能已初始化，继续")
+        # rospy.init_node('local_backend', anonymous=True, disable_signals=True)
+        if rclpy.ok():  # 已经初始化过
+            return
+        rclpy.init(args=None)  # ROS2 ADD
+        rclpy_node = rclpy.create_node('local_backend')  # ROS2 ADD
+    # except rospy.ROSException:
+    except Exception as e:# ROS2 ADD
+        logger.warning("ROS 可能已初始化，继续", e)
 
 class SlamDataService():
     _inited = False
@@ -134,8 +166,16 @@ class SlamDataService():
         if SlamDataService._inited:
             return
         ros_init_once()
-        rospy.Subscriber("/xv_sdk/xv_dev/slam/visual_pose",
-                         PoseStamped, slam_cb, queue_size=10)
+        if env == '1':
+            # rospy.Subscriber("/xv_sdk/xv_dev/slam/visual_pose",
+            #                 PoseStamped, slam_cb, queue_size=10)
+            pass
+        elif env == '2':
+            global rclpy_node
+            rclpy_node.create_subscription(PoseStamped,  # ROS2 ADD
+                                           "/xv_sdk/xv_dev/slam/visual_pose",  # ROS2 ADD
+                                           slam_cb,  # ROS2 ADD
+                                           qos_sensor)  # ROS2 ADD
 
         # 你已有的视频话题（彩色图）
         try:

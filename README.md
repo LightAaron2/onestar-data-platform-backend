@@ -16,6 +16,11 @@ pip install -r requirements.txt
 uvicorn app.main:app --reload --host 0.0.0.0 --port 8888 # 有 rospy环境
 
 IS_LOCAL_TEST=true uvicorn app.main:app --reload --host 0.0.0.0 --port 8888  # 无 rospy环境 - Raymond
+
+conda activate Test
+cd data-open-platform-backend
+python3 -m uvicorn app.main:app --reload --host 0.0.0.0 --port 8888
+#Aaron
 ```
 
 ## 停止服务

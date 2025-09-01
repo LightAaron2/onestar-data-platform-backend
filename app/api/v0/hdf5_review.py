@@ -13,7 +13,7 @@ from fastapi.responses import StreamingResponse, Response, JSONResponse
 FILE_DIR = os.path.dirname(os.path.abspath(__file__))      # .../app/api/v0
 APP_DIR = os.path.dirname(os.path.dirname(FILE_DIR))       # -> .../app
 PROJECT_ROOT = os.path.dirname(APP_DIR)                    # -> .../   (与 app 同级)
-DATA_DIR = os.path.join(PROJECT_ROOT, "recorded_data")     # -> .../recorded_data
+DATA_DIR = os.path.join(PROJECT_ROOT, "recorded")     # -> .../recorded_data
 os.makedirs(DATA_DIR, exist_ok=True)
 
 print("DATA_DIR =", DATA_DIR)
