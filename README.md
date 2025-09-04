@@ -20,6 +20,10 @@ IS_LOCAL_TEST=true uvicorn app.main:app --reload --host 0.0.0.0 --port 8888  # �
 conda activate Test
 cd data-open-platform-backend
 python3 -m uvicorn app.main:app --reload --host 0.0.0.0 --port 8888
+
+conda activate Test
+
+python3 -m uvicorn app.main:app --reload --host 0.0.0.0 --port 8888
 #Aaron
 ```
 
@@ -37,3 +41,9 @@ Ctrl + C
 ### 未做API
 
 - **GET** `/api/v0/data` - 取数据
+
+
+榜单：
+详细榜单，呈现榜单内容在左侧，文章在右侧
+
+概念掌握的还行

@@ -1,7 +1,7 @@
 from fastapi import APIRouter
 from fastapi.responses import StreamingResponse, Response, JSONResponse 
 from typing import Optional  
-from ...service.slam_data import SlamDataService
+from ...service.slam_data import SlamDataService, TofService
 import time, json  
 # ====== 新增导入用于下载文件 ======
 from fastapi.responses import FileResponse  # ADD
@@ -84,6 +84,7 @@ async def get_data_sse():
 @router.get("/api/v0/video/snapshot")
 @router.get("/test/api/v0/video/snapshot")
 async def get_video_snapshot():
+    print("ENTER THE get_video_mjpeg() FUNCTION...")
     jpg = SlamDataService.video_latest_jpeg()
     if jpg is None:
         return Response(status_code=204)
@@ -93,10 +94,27 @@ async def get_video_snapshot():
 @router.get("/api/v0/video/mjpeg")
 @router.get("/test/api/v0/video/mjpeg")
 async def get_video_mjpeg():
+    print("ENTER THE get_video_mjpeg() FUNCTION...")
     boundary = "frame"
     headers = {"Content-Type": f"multipart/x-mixed-replace; boundary={boundary}"}
     return StreamingResponse(SlamDataService.video_mjpeg_generator(),
                              headers=headers)
+
+
+# ======= TOF：最新快照 =======
+@router.get("/api/v0/video/tof/snapshot")
+def api_tof_snapshot():
+    jpg = TofService.latest_jpeg()
+    if not jpg:
+        return Response(status_code=204)
+    return Response(content=jpg, media_type="image/jpeg")
+
+# ======= TOF：MJPEG 流 =======
+@router.get("/api/v0/video/tof/mjpeg")
+async def api_tof_mjpeg():
+    print("ENTER THE api_tof_mjpeg() FUNCTION...")
+    gen = TofService.mjpeg_generator(fps=15, quality=80)
+    return StreamingResponse(gen, media_type="multipart/x-mixed-replace; boundary=frame")                        
 
 # 登录、ping
 @router.post("/api/v0/login/account")       
