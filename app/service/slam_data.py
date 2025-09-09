@@ -54,9 +54,9 @@ _cond        = threading.Condition()
 # ========== 运行模式 ==========
 # 0: 本地模拟（未启用）  1: ROS1（未启用）  2: ROS2
 env = '2'                                           # ROS2 ADD
-topic_pose = "/xv_sdk/SN250801DR48FP25001206/pose"  # SLAM话题  ROS2 ADD
-topic_rgb  = "/xv_sdk/SN250801DR48FP25001206/rgb/image"  # RGB视频话题  ROS2 ADD
-topic_tof = "/xv_sdk/SN250801DR48FP25001206/tof/depth/image_rect_raw"  # TOF 深度图话题  ROS2 ADD
+topic_pose = "/xv_sdk/SN250801DR48FP25001085/pose"  # SLAM话题  ROS2 ADD
+topic_rgb  = "/xv_sdk/SN250801DR48FP25001085/rgb/image"  # RGB视频话题  ROS2 ADD
+topic_tof = "/xv_sdk/SN250801DR48FP25001085/tof/depth/image_rect_raw"  # TOF 深度图话题  ROS2 ADD
 
 # ========== ROS2 全局上下文 ==========
 rclpy_node = None            # ROS2 ADD
